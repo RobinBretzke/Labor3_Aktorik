@@ -33,10 +33,13 @@ BAUD           = 115200
 MAX_RPM        = 200
 TARGET_REVS    = 2.5
 
-# Strom aus UART-Rohwert: 3,3 V / 4096 * Rohwert * CURRENT_GAIN  -> Ergebnis in A
+# Strom aus UART-Rohwert. Shunt R100 = 0,1 Ohm direkt am ADC -> I = U / 0,1 = U * 10
+# Gemessen: 12 mV am Shunt bei 120 mA, ADC-Rohwert ändert sich dabei nur um ~1
+# -> Firmware liefert offenbar 8 Bit (oder 12 Bit >> 4). Nach Firmware-Fix auf
+#    volle 12 Bit: ADC_STEPS = 4096 setzen.
 ADC_VREF       = 3.3
-ADC_STEPS      = 4096
-CURRENT_GAIN   = 100      # per Multimeter bestätigt: 120 mA ≈ 1,5 ADC-Schritte
+ADC_STEPS      = 256      # 8 Bit (aktuelle Firmware); 4096 bei vollen 12 Bit
+CURRENT_GAIN   = 10       # 1 / 0,1 Ohm
 
 
 def raw_to_ma(raw: int) -> float:
@@ -738,7 +741,8 @@ class App:
             self._idle_raw.popleft()
         current = raw_to_ma(raw - self._curr_offset_raw)
         self.plot_curr.add(now, current)
-        if self._counting:
+        # Nur Werte > 0 gehen in den Mittelwert ein (0-Werte = unter der ADC-Auflösung)
+        if self._counting and current > 0:
             self._curr_sum += current
             self._curr_n += 1
             avg = self._curr_sum / self._curr_n
