@@ -6,6 +6,7 @@ import serial.tools.list_ports
 import threading
 import queue
 import time
+from collections import deque
 import tkinter as tk
 from tkinter import ttk
 
@@ -30,20 +31,38 @@ def cobs_decode(data: bytes) -> bytes:
 
 BAUD           = 115200
 MAX_RPM        = 200
-TARGET_REVS    = 10
+TARGET_REVS    = 2.5
 
-# Strom aus UART-Rohwert: 3,3 V / 4096 * Rohwert * 10  -> Ergebnis in A
-ADC_VREF       = 3.3
-ADC_STEPS      = 4096
-CURRENT_GAIN   = 100
+KEEPALIVE_MS   = 500      # Fahrkommando wird in diesem Abstand wiederholt (wie im Original)
+TX_BYTE_GAP_MS = 0        # >0: Kommandos Byte für Byte mit Pause senden (Test gegen UART-Overrun im µC)
+RESYNC_ZERO    = False    # True: vor jedem Kommando ein 0x00 senden (COBS-Resync)
+DEBUG_LOG      = True     # gesendete Kommandos + Drehzahl in der Konsole protokollieren
+
+RPM_INTERVAL_MS = 50      # Meldeintervall der Drehzahl in ms (steckt im INIT-Kommando; Original war 400)
+RPM_SMOOTH_N    = 5       # Anzeige/Max-Drehzahl: Mittel über so viele Frames (5 x 40 ms = 200 ms)
+RPM_TIMEOUT_S   = 2.5 * RPM_INTERVAL_MS / 1000   # so lange ohne Drehzahl-Frame = Motor steht
 
 
-def raw_to_ma(raw: int) -> float:
-    amps = (ADC_VREF / ADC_STEPS) * raw * CURRENT_GAIN
-    return amps * 1000.0
-    print(amps)
+def cobs_encode(data: bytes) -> bytes:
+    out = bytearray()
+    block = bytearray()
+    for b in data:
+        if b == 0:
+            out.append(len(block) + 1); out += block; block.clear()
+        else:
+            block.append(b)
+            if len(block) == 254:
+                out.append(255); out += block; block.clear()
+    out.append(len(block) + 1); out += block
+    return bytes(out) + b"\x00"
 
-CMD_INIT_SPEED = b"\x02\x63\x04\x90\x01\xF4\x00"
+
+def make_cmd(payload: bytes) -> bytes:
+    """Payload + Prüfsumme (Summe der Bytes, low byte), COBS-kodiert."""
+    return cobs_encode(payload + bytes([sum(payload) & 0xFF]))
+
+
+CMD_INIT_SPEED = make_cmd(bytes([0x63, 0x00]) + RPM_INTERVAL_MS.to_bytes(2, "little"))
 CMD_MAX_SPEED  = b"\x05\x01\x02\xFF\x02\x00"
 CMD_STOP       = b"\x05\x01\x02\x80\x83\x00"
 
@@ -131,7 +150,6 @@ class App:
         self.root.title("Labor3")
         self.root.configure(bg="#1e1e2e")
         self.root.resizable(False, False)
-        self.root.geometry("480x840")
 
         self._running = False
         self._ser = None
@@ -143,10 +161,14 @@ class App:
         self._max_rpm = 0
         self._last_rpm_time = 0.0
 
-        self._curr_sum = 0.0
-        self._curr_n = 0
-
         self._last_rpm = 0
+        self._last_rpm_rx = 0.0              # Zeitpunkt des letzten Drehzahl-Frames
+        self._rpm_hist = deque(maxlen=RPM_SMOOTH_N)
+        self._rpm_rx_times = deque(maxlen=100)
+        self._run_id = 0
+        self._rx_stats = {"rpm": 0, "fehler": 0, "rpm_last": None}
+        self._stats_t = time.time()
+        self._log_t0 = time.time()
         self._rx_queue = queue.Queue()   # Lese-Thread -> Hauptthread
 
         self._build_ui()
@@ -215,15 +237,6 @@ class App:
         tk.Label(f2, textvariable=self._lbl_max, bg="#313244", fg="#89dceb",
                  font=("Helvetica", 20, "bold")).pack()
 
-        # ---Avg current 
-        f3 = tk.Frame(outer, bg="#313244", padx=16, pady=10)
-        f3.pack(fill=tk.X, pady=(4, 0))
-        tk.Label(f3, text="Strom", bg="#313244", fg="#6c7086",
-                    font=("Helvetica", 10)).pack()
-        self._current_avg = tk.StringVar(value="– mA")
-        tk.Label(f3, textvariable=self._current_avg, bg="#313244", fg="#89dceb",
-                    font=("Helvetica", 20, "bold")).pack()
-
         # --- Start-Button ---
         self._btn_start = tk.Button(
             outer, text="▶  Start",
@@ -267,12 +280,15 @@ class App:
         if self._ser and self._ser.is_open:
             self._disconnect()
         try:
-            self._ser = serial.Serial(port=port, baudrate=BAUD, timeout=1)
+            # exclusive=True: Port kann nicht gleichzeitig von einem zweiten
+            # Programm (z. B. einer noch offenen Skript-Instanz) geöffnet werden
+            self._ser = serial.Serial(port=port, baudrate=BAUD, timeout=1,
+                                      exclusive=True)
             self._ser.reset_input_buffer()   # alte/halbe Bytes im Puffer verwerfen
             self._running = True
             self._thread = threading.Thread(target=self._read_loop, daemon=True)
             self._thread.start()
-            self._ser.write(CMD_INIT_SPEED)
+            self._send(CMD_INIT_SPEED, "INIT")
             self._status.set(f"Verbunden: {port} @ {BAUD}")
             self._port_cb.config(state="disabled")
             self._btn_disconnect.config(state="normal")
@@ -286,14 +302,16 @@ class App:
         self._running = False
         if self._ser and self._ser.is_open:
             try:
-                self._ser.write(CMD_STOP)
+                for _ in range(3):            # STOP mehrfach, Port ist danach zu
+                    self._send(CMD_STOP, "STOP (Trennen)")
+                    time.sleep(0.02)
+                self._ser.flush()             # warten, bis alles rausgeschrieben ist
                 self._ser.close()
             except Exception:
                 pass
         self._ser = None
         self._lbl_rpm.set("0 rpm")
         self._lbl_max.set("– rpm")
-        self._current_avg.set("– mA")
         self.gauge_rpm.set_value(0)
         self.gauge_rev.set_value(0)
         self._btn_disconnect.config(state="disabled")
@@ -309,20 +327,20 @@ class App:
             return
         self._total_revs = 0.0
         self._max_rpm = 0
-        self._curr_sum = 0.0      # Strom-Mittelwert bei neuem Start zurücksetzen
-        self._curr_n = 0
+        self._rpm_hist.clear()
         self._last_rpm_time = time.time()
         self._counting = True
         self._at_max = True
         self._btn_start.config(state="disabled")
         self._btn_abort.config(state="normal")
         self._lbl_max.set("– rpm")
-        self._current_avg.set("– mA")
         self.gauge_rev.set_value(0)
         self._status.set("Motor läuft – zähle Umdrehungen …")
-        self._ser.write(b"\x00" + CMD_INIT_SPEED)
-        self._ser.write(b"\x00" + CMD_MAX_SPEED)
-        self._keep_alive()
+        self._run_id += 1
+        self._send(CMD_INIT_SPEED, "INIT")
+        # kleine Pause, damit die Firmware das erste Frame verarbeiten kann
+        self.root.after(30, self._keep_alive, self._run_id)
+        self.root.after(1000, self._check_started, self._run_id)
 
     def _stop_run(self):
         if not self._counting:
@@ -332,10 +350,6 @@ class App:
         self._send_stop()
         self.gauge_rev.set_value(TARGET_REVS)
         self._lbl_max.set(f"{self._max_rpm} rpm")
-        if self._curr_n:
-            self._current_avg.set(f"{self._curr_sum / self._curr_n:.0f} mA")
-        else:
-            self._current_avg.set("– mA")
         self._status.set(f"Fertig – Max. Drehzahl: {self._max_rpm} rpm")
         self._btn_start.config(state="normal")
         self._btn_abort.config(state="disabled")
@@ -355,23 +369,74 @@ class App:
         if self._at_max or not self._ser or not self._ser.is_open:
             return  # neuer Lauf gestartet oder getrennt
         try:
-            self._ser.write(b"\x00" + CMD_STOP)   # führendes 0x00 = Resync
+            self._send(CMD_STOP, f"STOP (noch {tries}x)")
         except Exception as e:
             print(f"STOP-Schreibfehler: {e}")
-        if tries > 1 and self._last_rpm != 0:
+        # mindestens 3x senden, danach weiter, solange noch Drehzahl gemeldet wird
+        if tries > 1 and (not self._motor_stopped() or tries > 18):
             self.root.after(100, self._send_stop, tries - 1)
-        elif self._last_rpm != 0:
+        elif not self._motor_stopped():
             self._status.set("Warnung: Motor meldet nach STOP noch Drehzahl!")
+            self._diagnose_rx()
 
-    def _keep_alive(self):
-        if not self._at_max or not self._running:
+    def _diagnose_rx(self):
+        """Prüft, ob der Controller überhaupt noch Kommandos empfängt:
+        INIT mit anderem Meldeintervall (400 ms) senden. Ändert sich die Rate der
+        Drehzahl-Frames nicht, ist der Empfang im Controller tot."""
+        print("DIAGNOSE: sende INIT mit 400 ms Intervall – ändert sich die Frame-Rate?")
+        self._send(make_cmd(bytes([0x63, 0x00]) + (400).to_bytes(2, "little")),
+                   "INIT (Diagnose 400ms)")
+        self.root.after(1500, self._diagnose_rx_result)
+
+    def _diagnose_rx_result(self):
+        now = time.time()
+        n = sum(1 for t in self._rpm_rx_times if t >= now - 1.0)
+        if n > 6:
+            msg = (f"Controller EMPFÄNGT NICHT MEHR ({n} Drehzahl-Frames/s statt ~2,5). "
+                   "UART-Empfang im µC hängt – Controller zurücksetzen!")
+        else:
+            msg = (f"Controller empfängt noch (Rate jetzt {n}/s), ignoriert aber STOP – "
+                   "Ursache in der Firmware-Logik.")
+            self._send(CMD_INIT_SPEED, "INIT (zurück)")
+        print("DIAGNOSE: " + msg)
+        self._status.set("µC empfängt nicht mehr – Controller zurücksetzen!" if n > 6
+                         else "µC empfängt, ignoriert aber STOP (Firmware?)")
+
+    def _send(self, cmd: bytes, name: str):
+        """Zentrale Sendefunktion – alle Kommandos laufen hier durch."""
+        if not self._ser or not self._ser.is_open:
             return
-        if self._ser and self._ser.is_open:
-            try:
-                self._ser.write(b"\x00" + CMD_MAX_SPEED)
-            except Exception as e:
-                print(f"Schreibfehler: {e}")
-        self.root.after(500, self._keep_alive)
+        data = (b"\x00" + cmd) if RESYNC_ZERO else cmd
+        if TX_BYTE_GAP_MS > 0:
+            for b in data:
+                self._ser.write(bytes([b]))
+                self._ser.flush()
+                time.sleep(TX_BYTE_GAP_MS / 1000)
+        else:
+            self._ser.write(data)
+        if DEBUG_LOG:
+            print(f"{time.time() - self._log_t0:8.3f}  TX {name:<16} {data.hex(' ')}")
+
+    def _keep_alive(self, run_id: int):
+        # run_id verhindert, dass alte Keep-Alive-Ketten nach Stop/Start weiterlaufen
+        if run_id != self._run_id or not self._at_max or not self._running:
+            return
+        try:
+            self._send(CMD_MAX_SPEED, "MAX_SPEED")
+        except Exception as e:
+            print(f"Schreibfehler: {e}")
+        self.root.after(KEEPALIVE_MS, self._keep_alive, run_id)
+
+    def _motor_stopped(self) -> bool:
+        """Stillstand: 0 rpm gemeldet ODER länger keine Drehzahl-Frames mehr
+        (die Firmware sendet bei stehendem Motor offenbar keine)."""
+        return (self._last_rpm == 0
+                or time.time() - self._last_rpm_rx > RPM_TIMEOUT_S)
+
+    def _check_started(self, run_id: int):
+        if run_id == self._run_id and self._at_max and self._last_rpm == 0:
+            self._status.set("Warnung: Motor meldet 1 s nach Start keine Drehzahl!")
+            print("WARNUNG: keine Drehzahl 1 s nach Start")
 
     # ---------------------------------------------------------------- Serial --
 
@@ -405,9 +470,8 @@ class App:
             value = int.from_bytes(decoded[6:10], "little", signed=True)
             if code == 0x0630:
                 self._rx_queue.put(("rpm", value, time.time()))
-            elif code == 0x0640:
-                self._rx_queue.put(("current", value, time.time()))
         except Exception as e:
+            self._rx_stats["fehler"] += 1
             print(f"Frame-Fehler: {e} | {len(raw)} Bytes: {raw.hex(' ')}")
 
     def _poll_queue(self):
@@ -416,35 +480,49 @@ class App:
             while True:
                 name, value, now = self._rx_queue.get_nowait()
                 if name == "rpm":
+                    self._rx_stats["rpm"] += 1
+                    self._rx_stats["rpm_last"] = value
                     self._handle_rpm(value, now)
-                elif name == "current":
-                    self._handle_current(value)
         except queue.Empty:
             pass
+        if DEBUG_LOG and time.time() - self._stats_t >= 1.0:
+            st = self._rx_stats
+            print(f"{time.time() - self._log_t0:8.3f}  RX/s: rpm-Frames {st['rpm']}"
+                  f" (letzte rpm {st['rpm_last']}), Frame-Fehler {st['fehler']}")
+            self._rx_stats = {"rpm": 0, "fehler": 0, "rpm_last": st["rpm_last"]}
+            self._stats_t = time.time()
+        # Firmware meldet bei Stillstand keine Drehzahl mehr -> Anzeige auf 0 setzen
+        if self._last_rpm != 0 and self._motor_stopped():
+            self._last_rpm = 0
+            self._rpm_hist.clear()
+            self._lbl_rpm.set("0 rpm")
+            self.gauge_rpm.set_value(0)
         self.root.after(20, self._poll_queue)
 
     def _handle_rpm(self, rpm: int, now: float):
+        if DEBUG_LOG and rpm != self._last_rpm:
+            print(f"{now - self._log_t0:8.3f}  RX rpm {rpm}")
         self._last_rpm = rpm
+        self._last_rpm_rx = now
+        self._rpm_rx_times.append(now)
+        # Einzelwerte springen (z. B. 83 / 166 / 250) wegen der kurzen Messfenster
+        # -> für Anzeige und Max-Drehzahl gleitend mitteln.
+        # Für die Umdrehungszählung werden die Rohwerte integriert; dort heben
+        # sich die Sprünge gegenseitig auf.
+        self._rpm_hist.append(rpm)
+        rpm_avg = round(sum(self._rpm_hist) / len(self._rpm_hist))
         if self._counting:
             dt = now - self._last_rpm_time
             self._total_revs += max(0, rpm) * dt / 60.0
-            if rpm > self._max_rpm:
-                self._max_rpm = rpm
+            if len(self._rpm_hist) == RPM_SMOOTH_N and rpm_avg > self._max_rpm:
+                self._max_rpm = rpm_avg
         self._last_rpm_time = now
-        self._lbl_rpm.set(f"{rpm} rpm")
-        self.gauge_rpm.set_value(rpm)
+        self._lbl_rpm.set(f"{rpm_avg} rpm")
+        self.gauge_rpm.set_value(rpm_avg)
         if self._counting:
             self.gauge_rev.set_value(self._total_revs)
             if self._total_revs >= TARGET_REVS:
                 self._stop_run()
-
-    def _handle_current(self, raw: int):
-        current = raw_to_ma(raw)
-        print(raw)
-        if self._counting:
-            self._curr_sum += current
-            self._curr_n += 1
-            self._current_avg.set(f"{self._curr_sum / self._curr_n:.0f} mA")
 
     def _on_close(self):
         self._disconnect()

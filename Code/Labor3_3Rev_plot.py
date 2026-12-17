@@ -38,7 +38,7 @@ TARGET_REVS    = 2.5
 # -> Firmware liefert offenbar 8 Bit (oder 12 Bit >> 4). Nach Firmware-Fix auf
 #    volle 12 Bit: ADC_STEPS = 4096 setzen.
 ADC_VREF       = 3.3
-ADC_STEPS      = 256      # 8 Bit (aktuelle Firmware); 4096 bei vollen 12 Bit
+ADC_STEPS      = 265      # 8 Bit (aktuelle Firmware); 4096 bei vollen 12 Bit
 CURRENT_GAIN   = 10       # 1 / 0,1 Ohm
 
 
